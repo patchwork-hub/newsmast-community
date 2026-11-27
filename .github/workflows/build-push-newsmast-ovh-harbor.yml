@@ -1,0 +1,138 @@
+name: Build and push Newsmast Community OVH Harbor images
+run-name: Build and push Newsmast Community OVH Harbor images by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - deploy
+
+env:
+  HARBOR_REGISTRY: 44eda7q3.gra7.container-registry.ovh.net
+  HARBOR_PROJECT: newsmast-community
+  HARBOR_USERNAME: robot$newsmastcommunity
+  COMPOSE_FILE: docker-compose-ovh.yaml
+  DEPLOY_DIR: /home/ubuntu/newsmast-community
+  WEB_IMAGE_TAG: web-${{ github.sha }}
+  STREAMING_IMAGE_TAG: streaming-${{ github.sha }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    name: Build and push web image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Login to OVH Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ env.HARBOR_USERNAME }}
+          password: ${{ secrets.NEWSMAST_HARBOR_PASSWORD }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            SOURCE_COMMIT=${{ github.sha }}
+          tags: |
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/web:${{ env.WEB_IMAGE_TAG }}
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/web:latest
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
+
+  build-streaming:
+    name: Build and push streaming image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Login to OVH Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ env.HARBOR_USERNAME }}
+          password: ${{ secrets.NEWSMAST_HARBOR_PASSWORD }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push streaming image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./streaming/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            SOURCE_COMMIT=${{ github.sha }}
+          tags: |
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/streaming:${{ env.STREAMING_IMAGE_TAG }}
+            ${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/streaming:latest
+          cache-from: type=gha,scope=streaming
+          cache-to: type=gha,scope=streaming,mode=max
+
+  deploy-compose:
+    name: Update compose image tags and deploy to OVH
+    # Self-hosted runner installed on 91.134.45.144 with this label
+    runs-on: [self-hosted, newsmast-community-runner]
+    needs: [build-web, build-streaming]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Update image tags in compose file
+        run: |
+          WEB_IMAGE="${HARBOR_REGISTRY}/${HARBOR_PROJECT}/web:${WEB_IMAGE_TAG}"
+          STREAMING_IMAGE="${HARBOR_REGISTRY}/${HARBOR_PROJECT}/streaming:${STREAMING_IMAGE_TAG}"
+
+          # Replaces every web image line (web + sidekiq) and the streaming image line
+          sed -i "\|image: .*/web:|c\    image: ${WEB_IMAGE}" "${COMPOSE_FILE}"
+          sed -i "\|image: .*/streaming:|c\    image: ${STREAMING_IMAGE}" "${COMPOSE_FILE}"
+
+          echo "Updated compose file:"
+          grep -E "image:" "${COMPOSE_FILE}"
+
+      # .env.production lives in /home/ubuntu/newsmast-community/ and is placed manually; CI never writes it.
+      - name: Copy compose file to persistent deployment directory
+        run: |
+          test -f "${DEPLOY_DIR}/.env.production" || { echo "::error::missing ${DEPLOY_DIR}/.env.production"; exit 1; }
+          mkdir -p "${DEPLOY_DIR}"
+          cp -f "${COMPOSE_FILE}" "${DEPLOY_DIR}/"
+
+      - name: Login to OVH Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ env.HARBOR_USERNAME }}
+          password: ${{ secrets.NEWSMAST_HARBOR_PASSWORD }}
+
+      - name: Deploy with docker compose
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          docker compose -f "${COMPOSE_FILE}" config --quiet
+          docker compose -f "${COMPOSE_FILE}" pull
+          docker compose -f "${COMPOSE_FILE}" up -d 
+          docker compose -f "${COMPOSE_FILE}" ps
+
+      - name: Prune old images
+        if: always()
+        run: docker image prune -af --filter "until=168h" || true
